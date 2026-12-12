@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 - KVASS
+
+- Based on VODKA v0.6.3 with its startup input and reflection fixes.
+- Retains KVASS DirectStorage buffer reuse, opt-in partial GPU uploads and DSP reverb improvements.
+- Checks cryzolight/KVASS on GitHub for launcher updates.
+
+### VODKA upstream history
+
 ## 0.6.3 - First menu input and reflections
 
 - Fixed the first menu ignoring keyboard, mouse and controller input during startup compilation on supported builds. Thanks to the players who reported this in #756 and #781.

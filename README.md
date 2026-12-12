@@ -1,4 +1,48 @@
-# VODKA
+# KVASS
+
+**Born from VODKA. Brewed differently.**
+
+KVASS is an experimental Windows x64 fork of [VODKA v0.6.3](https://github.com/skuza-oss/vodka/releases/tag/v0.6.3) by skuza and contributors. We are testing three changes to the Xbox Series compatibility layer. Each change has its own commit so it can be reviewed or reverted independently.
+
+**KVASS v0.2.0.** The launcher checks this repository for updates. Actual gameplay performance remains to be measured.
+
+## What changed
+
+| Area | Default | Implementation |
+| --- | --- | --- |
+| DirectStorage | On | Workers reuse separate buffers for file reads and intermediate decompression. Each retained buffer is capped at 4 MiB, with up to 64 MiB of idle capacity across workers. Active requests use additional memory. |
+| GPU buffer uploads | Off | Eligible read-only GPU objects from 256 bytes through 1 MiB can send a single span from the first changed byte to the last. Identical images skip the copy. Mirrors share a 32 MiB cap. Direct mappings and readback use the upstream paths. |
+| Audio reverb | On | Packed real FFT, runtime AVX2 selection with a scalar fallback, and skipping silent inputs while retaining the audible reverb tail. The original VODKA convolution is kept as a test reference. |
+
+## Test the fork
+
+Build from this checkout using the [source build instructions](#build-from-source). The runtime and launcher retain their upstream filenames. To try partial uploads, open PowerShell in your **separate KVASS build directory** and run:
+
+```powershell
+$env:LARP_PARTIAL_OBJECT_UPLOADS = "1"
+.\vodka-launcher.exe
+```
+
+For the control run, fully exit both programs, set the variable to `"0"` in the same window and relaunch. Compare the same route, graphics settings, frame generation setting and cache state. Smaller transfers can cost extra CPU time for comparisons.
+
+To run the focused Rust tests from the repository root:
+
+```powershell
+cargo test --locked --lib -p larp-gpu -p larp-hle -- partial_upload partial_object_upload copy_stream:: modules::dstorage:: modules::dsp::
+```
+
+When sharing results, include your commit, hardware, driver, settings and reproduction steps. Please keep game files, personal data and saves out of reports. For contributions, select **cryzolight/KVASS** as the pull request base.
+
+## Credits and source
+
+KVASS adapts work from GIMZZY Optimized, including [eyyun's DirectStorage work](https://github.com/larpcity/larp/pull/1544), [molodayamama's upload work](https://github.com/larpcity/larp/pull/3900) and [ByBogdy's DSP work](https://github.com/ByBogdy/victory-bogdy/pull/118). The KVASS changes in `dstorage.rs`, `shadow.rs`, `host.rs`, `bufobj.rs`, `dsp.rs` and its convolution module are dated 12 December 2026. [GPL-3.0-or-later](LICENSE) applies. Third-party notices and the upstream acknowledgments are preserved below.
+
+---
+
+## VODKA v0.6.3 upstream documentation
+
+The sections below describe upstream VODKA, including its releases and performance figures.
+
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

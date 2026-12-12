@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "VODKA",
-  "version": "0.6.3",
-  "identifier": "app.skuza.vodka",
+  "productName": "KVASS",
+  "version": "0.2.0",
+  "identifier": "app.cryzolight.kvass",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "VODKA",
+      "title": "KVASS",
       "decorations": false,
       "width": 1040,
       "height": 700,
