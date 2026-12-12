@@ -23,12 +23,12 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -1208,8 +1208,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
+                let mut data = ScratchBuf::take(ScratchSlot::Source, size)
+                    .map_err(|hr| fail(hr, "allocating the source buffer"))?;
+                read_into(request, data.as_mut_slice())?;
                 out.copy_from_slice(&data);
                 Ok(size)
             })
@@ -1276,15 +1277,167 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+// KVASS, 2026-12-12. GIMZZY Optimized's adaptation of larpcity/larp #1544 (eyyun).
+// Limit cached capacity separately from the existing active staging budget.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+const SCRATCH_IDLE_BUDGET: usize = 64 << 20;
+static IDLE_SCRATCH_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Reserve newly idle capacity. Checked-out buffers are covered by the
+/// running requests' lifetimes and do not count as idle.
+fn reserve_idle(counter: &AtomicUsize, added: usize, budget: usize) -> bool {
+    added == 0
+        || counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(added).filter(|&next| next <= budget)
+            })
+            .is_ok()
+}
+
+#[derive(Clone, Copy)]
+enum ScratchSlot {
+    Source,
+    Intermediate,
+}
+
+struct WorkerScratch {
+    source: Vec<u8>,
+    intermediate: Vec<u8>,
+}
+
+impl WorkerScratch {
+    fn slot(&mut self, slot: ScratchSlot) -> &mut Vec<u8> {
+        match slot {
+            ScratchSlot::Source => &mut self.source,
+            ScratchSlot::Intermediate => &mut self.intermediate,
+        }
+    }
+}
+
+impl Drop for WorkerScratch {
+    fn drop(&mut self) {
+        let bytes = self.source.capacity() + self.intermediate.capacity();
+        if bytes != 0 {
+            IDLE_SCRATCH_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: RefCell<WorkerScratch> = const {
+        RefCell::new(WorkerScratch { source: Vec::new(), intermediate: Vec::new() })
+    };
+}
+
+/// Owns the checked-out Vec. A nested request can take the same slot
+/// without borrowing or overwriting its caller's bytes.
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Result<Self, HRESULT> {
+        let reusable = (1..=SCRATCH_RETAIN_CAP).contains(&len);
+        let mut buf = if reusable {
+            WORKER_SCRATCH
+                .try_with(|cell| {
+                    let mut scratch = cell.try_borrow_mut().ok()?;
+                    let buf = std::mem::take(scratch.slot(slot));
+                    if buf.capacity() != 0 {
+                        IDLE_SCRATCH_BYTES.fetch_sub(buf.capacity(), Ordering::Relaxed);
+                    }
+                    Some(buf)
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if len > buf.capacity() {
+            let capacity = if reusable { len.next_power_of_two() } else { len };
+            let mut larger = Vec::new();
+            if larger.try_reserve_exact(capacity).is_err() {
+                // Return the previous allocation even when growth fails.
+                drop(Self { buf, len: 0, slot });
+                return Err(E_OUTOFMEMORY);
+            }
+            buf = larger;
+        }
+        // Keep initialized tail bytes across checkouts. A consumer sees only
+        // bytes written by a successful read or the output length of inflate.
+        if len > buf.len() {
+            buf.resize(len, 0);
+        }
+        Ok(Self { buf, len, slot })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let cap = self.buf.capacity();
+        if !(1..=SCRATCH_RETAIN_CAP).contains(&cap) {
+            return;
+        }
+        let _ = WORKER_SCRATCH.try_with(|cell| {
+            let Ok(mut scratch) = cell.try_borrow_mut() else { return };
+            let idle = scratch.slot(self.slot);
+            let held = idle.capacity();
+            if (cap > held || (cap == held && self.buf.len() > idle.len()))
+                && reserve_idle(&IDLE_SCRATCH_BYTES, cap - held, SCRATCH_IDLE_BUDGET)
+            {
+                *idle = std::mem::take(&mut self.buf);
+            }
+        });
+    }
+}
+
+/// A memory source remains borrowed from its request until decoding ends.
+enum SourceBytes<'a> {
+    Borrowed(&'a [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(ScratchSlot::Intermediate, request.intermediate_size as usize)
+            .map_err(|hr| fail(request, hr, "allocating the zlib output buffer"))?;
+        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1422,17 +1575,70 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
+        // SAFETY: the title's source holds size bytes until completion;
+        // the borrow cannot outlive this request or escape the worker.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = ScratchBuf::take(ScratchSlot::Source, size)?;
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(SourceBytes::Scratch(bytes))
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn scratch_reuses_initialized_storage_with_independent_nested_borrows() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        std::thread::spawn(|| {
+            let mut source = ScratchBuf::take(ScratchSlot::Source, 64).unwrap();
+            let ptr = source.as_ptr();
+            source.as_mut_slice().fill(42);
+            let nested = ScratchBuf::take(ScratchSlot::Source, 32).unwrap();
+            let intermediate = ScratchBuf::take(ScratchSlot::Intermediate, 32).unwrap();
+            assert_ne!(ptr, nested.as_ptr());
+            assert_ne!(ptr, intermediate.as_ptr());
+            drop(nested);
+            drop(source);
+            drop(ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP + 1).unwrap());
+            drop(ScratchBuf::take(ScratchSlot::Source, 0).unwrap());
+
+            let mut source = ScratchBuf::take(ScratchSlot::Source, 40).unwrap();
+            assert_eq!(source.as_ptr(), ptr);
+            source.truncate(12);
+            assert_eq!(&*source, &[42; 12]);
+            drop(source);
+            let source = ScratchBuf::take(ScratchSlot::Source, 64).unwrap();
+            assert_eq!(&*source, &[42; 64]);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn scratch_respects_idle_budget_and_releases_it_on_thread_exit() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let counter = AtomicUsize::new(0);
+        assert!(reserve_idle(&counter, 12, 16));
+        assert!(!reserve_idle(&counter, 5, 16));
+        assert!(reserve_idle(&counter, 4, 16));
+        assert_eq!(counter.load(Ordering::Relaxed), 16);
+
+        let before = IDLE_SCRATCH_BYTES.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let source = ScratchBuf::take(ScratchSlot::Source, 64).unwrap();
+            let cap = source.buf.capacity();
+            drop(source);
+            assert_eq!(IDLE_SCRATCH_BYTES.load(Ordering::Relaxed), before + cap);
+        }).join().unwrap();
+        assert_eq!(IDLE_SCRATCH_BYTES.load(Ordering::Relaxed), before);
+    }
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
