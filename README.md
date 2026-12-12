@@ -1,47 +1,4 @@
-# KVASS
-
-**Born from VODKA. Brewed differently.**
-
-KVASS is an experimental Windows x64 fork of [VODKA v0.6.0](https://github.com/skuza-oss/vodka/releases/tag/v0.6.0) by skuza and contributors. We are testing three changes to the Xbox Series compatibility layer. Each change has its own commit so it can be reviewed or reverted independently.
-
-**Source preview · 12 December 2026.** No KVASS binary release or gameplay measurements yet. The inherited launcher still checks VODKA for updates. Keep test builds separate and skip launcher updates to avoid replacing a KVASS build with upstream files.
-
-## What changed
-
-| Area | Default | Implementation |
-| --- | --- | --- |
-| DirectStorage | On | Workers reuse separate buffers for file reads and intermediate decompression. Each retained buffer is capped at 4 MiB, with up to 64 MiB of idle capacity across workers. Active requests use additional memory. |
-| GPU buffer uploads | Off | Eligible read-only GPU objects from 256 bytes through 1 MiB can send a single span from the first changed byte to the last. Identical images skip the copy. Mirrors share a 32 MiB cap. Direct mappings and readback use the upstream paths. |
-| Audio reverb | On | Packed real FFT, runtime AVX2 selection with a scalar fallback, and skipping silent inputs while retaining the audible reverb tail. The original VODKA convolution is kept as a test reference. |
-
-## Test the fork
-
-Build from this checkout using the [source build instructions](#build-from-source). The runtime and launcher retain their upstream filenames. To try partial uploads, open PowerShell in your **separate KVASS build directory** and run:
-
-```powershell
-$env:LARP_PARTIAL_OBJECT_UPLOADS = "1"
-.\vodka-launcher.exe
-```
-
-For the control run, fully exit both programs, set the variable to `"0"` in the same window and relaunch. Compare the same route, graphics settings, frame generation setting and cache state. Smaller transfers can cost extra CPU time for comparisons.
-
-To run the focused Rust tests from the repository root:
-
-```powershell
-cargo test --locked --lib -p larp-gpu -p larp-hle -- partial_upload partial_object_upload copy_stream:: modules::dstorage:: modules::dsp::
-```
-
-When sharing results, include your commit, hardware, driver, settings and reproduction steps. Please keep game files, personal data and saves out of reports. For contributions, select **cryzolight/KVASS** as the pull request base.
-
-## Credits and source
-
-KVASS adapts work from GIMZZY Optimized, including [eyyun's DirectStorage work](https://github.com/larpcity/larp/pull/1544), [molodayamama's upload work](https://github.com/larpcity/larp/pull/3900) and [ByBogdy's DSP work](https://github.com/ByBogdy/victory-bogdy/pull/118). The KVASS changes in `dstorage.rs`, `shadow.rs`, `host.rs`, `bufobj.rs`, `dsp.rs` and its convolution module are dated 12 December 2026. [GPL-3.0-or-later](LICENSE) applies. Third-party notices and the upstream acknowledgments are preserved below.
-
----
-
-## VODKA v0.6.0 upstream documentation
-
-The downloads, support channels, updater and performance figures below refer to upstream VODKA.
+# VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
@@ -68,9 +25,15 @@ For a per-user Windows installation, download `VODKA-Setup.exe` and `SHA256SUMS.
 
 For a portable installation, download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
 
+To keep launcher settings beside the executable, create an empty file named `vodka-portable.txt` next to `vodka-launcher.exe` before first launch. Existing saves and settings stay where they are.
+
+New installations follow the Windows display language. Choose **Settings → Game & Paths → Launcher Language** to switch languages or return to **System Default**. This setting only changes the launcher. The game has its own text and subtitle setting.
+
+If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
+
 ### GUI launcher
 
-Keep `vodka-launcher.exe` beside `vodka.exe` and open it. Point it to your game folder, install the verified runtimes (including NVIDIA Streamline and built-in **MFG-Unlocker** for RTX 20/30/40 DLSS Frame Generation), customize your theme in **Settings → Game & Paths** (synced live to the in-game `F9` performance HUD, `F10` menu, and Compiling Pipelines banner via `LARP_OVERLAY_THEME`), remap controls in **Settings → Keybinds**, adjust your quick graphics settings on the Play screen, and hit **Play**. Settings auto-save directly to `settings.ini` and the launcher config, and the launcher automatically checks GitHub Releases for SHA-256-verified updates. The launcher uses Microsoft Edge WebView2.
+Keep `vodka-launcher.exe` beside `vodka.exe`. Open the launcher, choose your game folder and install any missing files under **Runtimes**. Set graphics options on **Play** and remap keys in **Settings → Controls**. Changes save automatically. The launcher requires Microsoft Edge WebView2.
 
 ### Command line
 
@@ -101,7 +64,13 @@ frame_generation = 2x
 reflex = on
 ```
 
-`upscaler_mode` takes `native` (DLAA: full resolution, Series X only), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
+Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
+
+`upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
+
+For Series S DLAA, select an output resolution up to 2560×1440, then choose DLSS and Native / DLAA. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if the memory checks fail.
+
+On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Quality and 960×544 for Performance. Scaled modes round to whole 16-pixel tiles to keep reflection buffers aligned. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
@@ -215,15 +184,26 @@ Scheduling, pipeline retention and long-frame diagnostics incorporate work from 
 
 ## Build from source
 
-Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. The packaging script looks for DXC in `DXC`, the Windows Kits, the Vulkan SDK under `C:\VulkanSDK`, and PATH, in that order. Set `DXC` explicitly if you need a specific compiler version.
+Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
+
+Run checks from the repository root in PowerShell. The launcher check installs the locked dependencies and builds the web UI before compiling the Tauri tests. These checks do not require game files.
+
+```powershell
+.\scripts\check.ps1                   # Runtime and launcher
+.\scripts\check.ps1 -Scope Runtime    # Runtime only
+.\scripts\check.ps1 -Scope Launcher   # Launcher only
+.\scripts\tests\build-release.ps1     # Temporary packaging fixtures
+```
+
+Keep Cargo build outputs separate for each checkout. Sharing a target directory between checkouts can reuse stale binaries. Cargo's registry cache can still be shared. Replacement shaders compile with up to four DXC workers. Use `cargo build -j 1` to compile them serially.
+
+To package a clean checkout, run the release script. For a local test build with uncommitted changes, pass `-AllowDirty`.
 
 ```powershell
 .\scripts\build-release.ps1
 ```
 
-The script builds `vodka.exe` with `-C target-cpu=x86-64-v3`, compiles the replacement shaders through Cargo, and writes `dist\vodka-win64`, its ZIP, and `dist\SHA256SUMS.txt`. Use `-TargetDir` to choose the Cargo output location or `-SkipBuild` to repackage an existing compatible release build. To run a source build, extract the resulting ZIP outside the checkout and follow the quick start.
-
-For a launcher build, install Node.js, pnpm, and WebView2. In `launcher\`, run `pnpm install` and `pnpm tauri build`. The packager bundles the launcher as `vodka-launcher.exe` when available.
+The script builds `vodka.exe` with `-C target-cpu=x86-64-v3` and bundles it with `vodka-launcher.exe` and the replacement shaders. It writes the portable folder, ZIP, installer and checksums under `dist\`. Use `-SkipInstaller` for a portable build. This also removes any previous installer from `dist\`. Use `-TargetDir` for a dedicated Cargo output directory or `-SkipBuild` to repackage an existing compatible release build. Extract the resulting ZIP outside the checkout and follow the quick start.
 
 ## License and credits
 
