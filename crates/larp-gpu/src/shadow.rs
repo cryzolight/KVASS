@@ -152,6 +152,8 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Last queued image of an eligible object. Locked only under OWNED_SENDS.
+    uploaded_baseline: Mutex<Option<UploadBaseline>>,
     /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
     /// maps, written in place at closes ([`objdirect`]); `None` otherwise.
     /// Never read back over PCIe: every snapshot, compare and merge path
@@ -2341,6 +2343,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            uploaded_baseline: Mutex::new(None),
             object_direct: None,
             readback: None,
             held: Default::default(),
@@ -4401,6 +4404,7 @@ pub(crate) enum Upload {
 /// from `offset` in `upload` to the start of `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
+    pub(crate) at: u64,
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
@@ -4419,11 +4423,13 @@ impl OwnedSend {
 
 /// The uploads waiting, and the upload memory they are cut from.
 struct Sends {
+    partial_scratch: Vec<u8>,
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
+    partial_scratch: Vec::new(),
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
@@ -4485,6 +4491,129 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+// KVASS, 2026-12-12. Based on GIMZZY Optimized's adaptation of
+// larpcity/larp #3900 by molodayamama. A single span preserves queue order.
+const PARTIAL_OBJECT_MAX: usize = 1 << 20;
+const BASELINES_LIMIT: usize = 32 << 20;
+static BASELINES: AtomicUsize = AtomicUsize::new(0);
+
+fn partial_object_uploads() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_PARTIAL_OBJECT_UPLOADS").is_ok_and(|v| v == "1"))
+}
+
+struct UploadBaseline(Box<[u8]>);
+
+impl UploadBaseline {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        BASELINES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n + bytes.len() <= BASELINES_LIMIT).then_some(n + bytes.len())
+        }).ok()?;
+        let mut data = Vec::new();
+        if data.try_reserve_exact(bytes.len()).is_err() {
+            BASELINES.fetch_sub(bytes.len(), Ordering::Relaxed);
+            return None;
+        }
+        data.extend_from_slice(bytes);
+        Some(Self(data.into_boxed_slice()))
+    }
+}
+
+impl Drop for UploadBaseline {
+    fn drop(&mut self) {
+        BASELINES.fetch_sub(self.0.len(), Ordering::Relaxed);
+    }
+}
+
+fn object_span(previous: &[u8], current: &[u8]) -> Option<(usize, usize)> {
+    debug_assert_eq!(previous.len(), current.len());
+    let first = first_difference(previous, current)?;
+    let end = last_difference(previous, current).unwrap_or(first) + 1;
+    Some((first, end))
+}
+
+#[cfg(test)]
+#[test]
+fn partial_object_upload_covers_all_changes_and_skips_identical_bytes() {
+    let original = [0; 257];
+    let mut current = original;
+    assert_eq!(object_span(&original, &current), None);
+    current[19] = 3;
+    current[256] = 7;
+    let (from, to) = object_span(&original, &current).unwrap();
+    assert_eq!((from, to), (19, 257));
+    let mut rebuilt = original;
+    rebuilt[from..to].copy_from_slice(&current[from..to]);
+    assert_eq!(rebuilt, current);
+}
+
+fn upload_object_span(shadow: &Arc<Shadow>, object: &crate::bufobj::Object) -> bool {
+    let len = shadow.len as usize;
+    let mut made = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if !object.in_class() {
+            return false;
+        }
+        let Sends { partial_scratch, staging, sends: pending } = &mut *sends;
+        if partial_scratch.try_reserve(len.saturating_sub(partial_scratch.len())).is_err() {
+            return false;
+        }
+        partial_scratch.resize(len, 0);
+        if !crate::host::read_title(shadow.start as *const u8, partial_scratch) {
+            return false;
+        }
+        let mut baseline = shadow.uploaded_baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let span = baseline.as_ref().map_or(Some((0, len)), |b| object_span(&b.0, partial_scratch));
+        let Some((from, to)) = span else {
+            crate::bufobj::sent_bytes(object, crate::bufobj::Sent::Close, partial_scratch, 0);
+            return true;
+        };
+        let size = (to - from) as u64;
+        match staging.cut_from(size, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                // SAFETY: this arena reservation holds exactly this many or more bytes.
+                let into = unsafe { std::slice::from_raw_parts_mut(data, size as usize) };
+                into.copy_from_slice(&partial_scratch[from..to]);
+                pending.push(OwnedSend { copy: shadow.clone(), upload, offset, at: from as u64, len: size, arena });
+                if let Some(b) = baseline.as_mut() {
+                    b.0[from..to].copy_from_slice(&partial_scratch[from..to]);
+                } else {
+                    *baseline = UploadBaseline::new(partial_scratch);
+                }
+                crate::bufobj::sent_bytes(object, crate::bufobj::Sent::Close, partial_scratch, size);
+                objdirect::queued(shadow);
+                OWNED_WAITING.store(true, Ordering::Release);
+                return true;
+            }
+            Err(want) => {
+                drop(baseline);
+                drop(sends);
+                drop(made.take());
+                let Some(buffer) = want.make() else { return false };
+                made = Some(buffer);
+                // Re-read and compare under the queue lock, because another
+                // upload may have arrived while the driver allocated.
+            }
+        }
+    }
+}
+
+#[test]
+fn partial_upload_reconstructs_unaligned_and_repeated_changes() {
+    let mut previous = [0; 513];
+    let mut current = previous;
+    for i in [0, 512, 16, 255, 256, 511, 1, 0] {
+        current[i] ^= 0xff;
+        let (start, end) = object_span(&previous, &current).unwrap();
+        assert_eq!((start, end), (i, i + 1));
+        previous[start..end].copy_from_slice(&current[start..end]);
+        assert_eq!(previous, current);
+        assert!(object_span(&previous, &current).is_none());
+    }
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
@@ -4496,6 +4625,19 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
+        return;
+    }
+    // A mapped object may change without a queued copy. Never compare it
+    // against a queued baseline, even if a particular direct write fell back.
+    if matches!(why, Upload::Written)
+        && shadow.object_direct.is_none()
+        && shadow.readback.is_none()
+        && let Some(object) = &shadow.uploaded
+        && object.in_class()
+        && (256..=PARTIAL_OBJECT_MAX as u64).contains(&shadow.len)
+        && partial_object_uploads()
+        && upload_object_span(shadow, object)
+    {
         return;
     }
     let mut made: Option<crate::staging::Made> = None;
@@ -4596,7 +4738,11 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    if shadow.uploaded.is_some() && partial_object_uploads() {
+        // A full fallback can supersede an earlier partial update.
+        shadow.uploaded_baseline.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
